@@ -3,6 +3,7 @@ world model (SuperMimic §3.3, Table A.5)."""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 import torch
@@ -12,6 +13,11 @@ from .motion_library import MotionLibrary
 from .nets import Critic, Policy
 from .replay_buffer import ReplayBuffer
 from .world_model import WorldModel
+
+# Data-parallel hook: averages the existing ``.grad`` of the given parameters across ranks.
+# Called right after ``backward()`` and before clipping, so every rank clips and steps on the
+# identical averaged gradient. ``None`` (single card) leaves the update path untouched.
+GradSync = Callable[[Iterable[torch.Tensor]], None]
 
 
 @dataclass
@@ -28,6 +34,7 @@ class WMTrainerCfg:
 class WorldModelTrainer:
     def __init__(self, wm: WorldModel, lib: MotionLibrary, cfg: WMTrainerCfg):
         self.wm, self.lib, self.cfg = wm, lib, cfg
+        self.grad_sync: GradSync | None = None
         self.opt = torch.optim.Adam(wm.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
         wm.enable_compile(cfg.compile)
 
@@ -53,6 +60,8 @@ class WorldModelTrainer:
             )
             self.opt.zero_grad(set_to_none=True)
             loss.backward()
+            if self.grad_sync is not None:
+                self.grad_sync(self.wm.parameters())
             gn = torch.nn.utils.clip_grad_norm_(self.wm.parameters(), self.cfg.grad_clip)
             self.opt.step()
             m["loss"] = loss.detach()
@@ -97,6 +106,7 @@ class PolicyTrainer:
         obs_noise: tuple[float, ...],
     ):
         self.wm, self.policy, self.critic, self.lib, self.cfg = wm, policy, critic, lib, cfg
+        self.grad_sync: GradSync | None = None
         self.opt = torch.optim.Adam(policy.parameters(), lr=cfg.lr, betas=cfg.betas)
         self.critic_opt = torch.optim.Adam(critic.parameters(), lr=cfg.critic_lr)
         nj = lib.default_joint_pos.numel()
@@ -143,6 +153,8 @@ class PolicyTrainer:
         loss = -J / cfg.horizon
         self.opt.zero_grad(set_to_none=True)
         loss.backward()
+        if self.grad_sync is not None:
+            self.grad_sync(self.policy.parameters())
         gn = torch.nn.utils.clip_grad_norm_(self.policy.parameters(), cfg.grad_clip_norm)
         torch.nn.utils.clip_grad_value_(self.policy.parameters(), cfg.grad_clip_value)
         self.opt.step()
@@ -191,6 +203,8 @@ class PolicyTrainer:
                     closs = torch.nn.functional.mse_loss(self.critic(*(x[idx] for x in X)), Y[idx])
                     self.critic_opt.zero_grad(set_to_none=True)
                     closs.backward()
+                    if self.grad_sync is not None:
+                        self.grad_sync(self.critic.parameters())
                     torch.nn.utils.clip_grad_norm_(self.critic.parameters(), cfg.critic_grad_clip)
                     self.critic_opt.step()
                     last = closs.detach()

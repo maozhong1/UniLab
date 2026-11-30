@@ -14,7 +14,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -27,6 +27,9 @@ from .nets import Critic, CriticCfg, Policy, PolicyCfg
 from .replay_buffer import ReplayBuffer
 from .trainers import PolicyTrainer, PolicyTrainerCfg, WMTrainerCfg, WorldModelTrainer
 from .world_model import WorldModel, WorldModelCfg, set_mlp_autocast
+
+if TYPE_CHECKING:
+    from unilab.ipc.dp_sync import DpParameterSync
 
 
 @dataclass
@@ -156,9 +159,20 @@ class SuperMimicRunner:
         device: str,
         log_dir: str | Path,
         resume: str | Path | None = None,
+        dp_sync: DpParameterSync | None = None,
     ):
         self.env, self.cfg = env, cfg
         self.device = torch.device(device)
+        # Data parallel: one runner per rank, each with its own envs / replay buffer; gradients
+        # are averaged across ranks before every optimizer step. Only rank 0 writes outputs.
+        self.dp_sync = dp_sync
+        self.rank = 0 if dp_sync is None else dp_sync.rank
+        self.is_main = self.rank == 0
+        if dp_sync is not None and cfg.schedule.max_hours is not None:
+            raise ValueError(
+                "schedule.max_hours is not supported with data parallelism: ranks would stop at "
+                "different iterations and hang in the next collective"
+            )
         torch.manual_seed(cfg.seed)
         if self.device.type == "xpu" and (cfg.wm_trainer.compile or cfg.policy_trainer.compile):
             # Horizontal fusion of independent small kernels: the compiled FK / reward graphs are
@@ -166,15 +180,18 @@ class SuperMimicRunner:
             torch._inductor.config.combo_kernels = True
         self.log_dir = Path(log_dir)
         self.log_dir.mkdir(parents=True, exist_ok=True)
-        self.writer = SummaryWriter(str(self.log_dir))
+        self.writer = SummaryWriter(str(self.log_dir)) if self.is_main else None
         self.wm, self.policy, self.critic, self.lib = build_models(env, cfg, device)
-        (self.log_dir / "supermimic_config.json").write_text(
-            json.dumps({"algo": asdict(cfg), "env": asdict(env.cfg)}, indent=2, default=str)
-        )
+        if self.is_main:
+            (self.log_dir / "supermimic_config.json").write_text(
+                json.dumps({"algo": asdict(cfg), "env": asdict(env.cfg)}, indent=2, default=str)
+            )
         self.wm_trainer = WorldModelTrainer(self.wm, self.lib, cfg.wm_trainer)
         self.policy_trainer = PolicyTrainer(
             self.wm, self.policy, self.critic, self.lib, cfg.policy_trainer, env.cfg.obs_noise_half
         )
+        if dp_sync is not None:
+            self._init_data_parallel(dp_sync)
         self.buffer = ReplayBuffer(
             env.num_envs,
             cfg.replay_capacity,
@@ -210,9 +227,24 @@ class SuperMimicRunner:
             self.load(resume)
         self._sync_actor()
 
+    def _init_data_parallel(self, dp: DpParameterSync) -> None:
+        """Join the process group, align every rank on rank 0's weights, hook gradient averaging."""
+        dp.start()
+        tensors: dict[str, torch.Tensor] = {}
+        for name, module in (("wm", self.wm), ("policy", self.policy), ("critic", self.critic)):
+            tensors.update({f"{name}.{k}": v for k, v in module.state_dict().items()})
+        dp.broadcast_from_rank0(tensors)
+        self.wm_trainer.grad_sync = dp.allreduce_gradients
+        self.policy_trainer.grad_sync = dp.allreduce_gradients
+        # Identical init is done; decorrelate replay sampling / critic minibatching across ranks.
+        torch.manual_seed(self.cfg.seed + 7919 * (self.rank + 1))
+        print(f"[SuperMimic] data parallel: rank {self.rank}/{dp.world_size} on {self.device}")
+
     # ------------------------------------------------------------------ checkpoints
 
     def save(self, name: str = "ckpt_latest.pt") -> None:
+        if not self.is_main:  # weights are identical on every rank
+            return
         torch.save(
             {
                 "iteration": self.iteration,
@@ -337,7 +369,10 @@ class SuperMimicRunner:
         if self._err is not None:
             raise self._err
         self.save("ckpt_latest.pt")
-        self.writer.flush()
+        if self.writer is not None:
+            self.writer.flush()
+        if self.dp_sync is not None:
+            self.dp_sync.close()
 
     def _run(self, pipelined: bool) -> None:
         sch, env = self.cfg.schedule, self.env
@@ -472,6 +507,8 @@ class SuperMimicRunner:
     def _log(
         self, agg, agg_n, finished_returns, finished_lens, timers, t_start, last_log, env_log
     ) -> None:
+        if self.writer is None:  # non-zero DP rank: the aggregates were already reset by the caller
+            return
         it, sch, w = self.iteration, self.cfg.schedule, self.writer
         elapsed = time.time() - t_start
         if agg_n > 0:

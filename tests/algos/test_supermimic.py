@@ -332,3 +332,69 @@ def test_runner_smoke(clips, tmp_path):
     runner.run()
     assert runner.num_updates > 0
     assert (tmp_path / "ckpt_latest.pt").exists()
+
+
+class _FakeDp:
+    """Stands in for DpParameterSync: records the collectives the runner issues."""
+
+    world_size = 2
+
+    def __init__(self, rank: int):
+        self.rank = rank
+        self.started = self.closed = False
+        self.broadcast_keys: list[str] = []
+        self.allreduce_calls = 0
+
+    def start(self):
+        self.started = True
+
+    def broadcast_from_rank0(self, tensors):
+        self.broadcast_keys = sorted(tensors)
+
+    def allreduce_gradients(self, parameters):
+        assert any(p.grad is not None for p in parameters)
+        self.allreduce_calls += 1
+
+    def close(self):
+        self.closed = True
+
+
+def _tiny_dp_cfg() -> SuperMimicCfg:
+    cfg = _small_cfg()
+    cfg.replay_capacity = 64
+    cfg.wm_trainer.batch_size = 32
+    cfg.wm_trainer.batches_per_update = 1
+    cfg.policy_trainer.batch_size = 16
+    cfg.policy_trainer.horizon = 4
+    cfg.schedule.total_iterations = 40
+    cfg.schedule.warmup_iterations = 20
+    cfg.schedule.log_interval = 20
+    cfg.schedule.checkpoint_interval = 40
+    return cfg
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_runner_data_parallel_hooks(clips, tmp_path, rank):
+    """Every rank broadcasts + averages gradients before each step; only rank 0 writes outputs."""
+    from unilab.algos.torch.supermimic import SuperMimicRunner
+
+    dp = _FakeDp(rank)
+    runner = SuperMimicRunner(
+        _make_env(clips, num_envs=8), _tiny_dp_cfg(), "cpu", tmp_path, dp_sync=dp
+    )
+    runner.run()
+    assert dp.started and dp.closed
+    prefixes = {k.split(".")[0] for k in dp.broadcast_keys}
+    assert prefixes == {"wm", "policy", "critic"}
+    assert dp.allreduce_calls >= runner.num_updates * 3  # wm + policy + >=1 critic step per update
+    assert (tmp_path / "ckpt_latest.pt").exists() == (rank == 0)
+    assert (tmp_path / "supermimic_config.json").exists() == (rank == 0)
+
+
+def test_runner_data_parallel_rejects_max_hours(clips, tmp_path):
+    from unilab.algos.torch.supermimic import SuperMimicRunner
+
+    cfg = _tiny_dp_cfg()
+    cfg.schedule.max_hours = 1.0
+    with pytest.raises(ValueError, match="max_hours"):
+        SuperMimicRunner(_make_env(clips, num_envs=8), cfg, "cpu", tmp_path, dp_sync=_FakeDp(0))
