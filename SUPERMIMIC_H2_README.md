@@ -14,6 +14,8 @@ Validation port of the SuperMimic reference implementation
 | Algorithm (torch): FK, state spec, world model, analytic heads, replay, imagination, trainers, runner | `src/unilab/algos/torch/supermimic/` |
 | Training entry (Hydra root `conf/supermimic`) | `scripts/train_supermimic.py` |
 | Detached XPU training launcher (nohup) | `scripts/supermimic/train_h2_xpu_nohup.sh` |
+| Task configs (Hydra) | `conf/supermimic/task/h2_supermimic/{mujoco,mujoco_xpu,mujoco_xpu_full,mujoco_xpu_continue100k,...}.yaml` |
+| Data pipeline (G1 CSV selection, G1 -> H2 retarget) | `scripts/motion/{select_g1_csv_for_h2,g1_csv_to_h2_npz2}.py` |
 | Benchmark (checkpoint or ONNX) / ONNX export | `scripts/supermimic/{eval_benchmark,export_onnx}.py` |
 | Rollout recording / offscreen video rendering | `scripts/supermimic/{record_rollout,render_rollout}.py` |
 | Tests | `tests/algos/test_supermimic.py` |
@@ -23,22 +25,21 @@ The env reproduces the SuperMimic mjlab env: obs 930 (10 x 93, term-major histor
 BeyondMimic reward x dt, pelvis height / tilt terminations, clip end and 10 s as truncations,
 reference-state init with pose / velocity / joint noise, mjlab target-frame timing (reset to `f`
 -> target `f + 1`), and the one-substep-stale body kinematics mjlab's reward / terminations see.
-The algorithm reads `s`, `xi`, executed actions and target frames through the env's `sm_*`attributes.
 
 ## Run
 
 ```bash
 # Intel XPU (torch 2.7.0+xpu): install once with `make sync-xpu`, then always `uv run --no-sync`.
 # Profile: 4096 envs, bf16 MLP matmuls, torch.compile, same data / schedule as the reference H2 run.
-uv run --no-sync scripts/train_supermimic.py task=h2_supermimic/mujoco_xpu
+uv run --no-sync scripts/train_supermimic.py task=h2_supermimic/mujoco_xpu        # 5.4k-clip set, 50k iterations
+uv run --no-sync scripts/train_supermimic.py task=h2_supermimic/mujoco_xpu_full   # 65.5k-clip full set, 250k iterations
 
 # Benchmark (eval protocol: no noise / DR, friction 1, start at the first frame).
 # --sample N picks N random clips (seed 0); --clip-list FILE (one npz stem per line) fixes the set,
 # so different checkpoints are compared on the same clips. --onnx <file> instead of --checkpoint.
-uv run scripts/supermimic/eval_benchmark.py --checkpoint logs/supermimic/H2SuperMimic/<run>/ckpt_latest.pt \
-    --npz-dir ~/work/sonic_vla_infer/bones-seed/selections/upright_nzp_h2_29dof_new \
-    --npz-dir ~/work/sonic_vla_infer/bones_seed_3k_new/npz_h2_29dof_new --sample 400 --out eval.json
-uv run scripts/supermimic/export_onnx.py --checkpoint logs/supermimic/H2SuperMimic/<run>/ckpt_latest.pt
+uv run --no-sync scripts/supermimic/eval_benchmark.py --checkpoint logs/supermimic/H2SuperMimic/<run>/ckpt_latest.pt \
+    --npz-dir <npz_dir> [--npz-dir <npz_dir2>] --sample 400 --out eval.json
+uv run --no-sync scripts/supermimic/export_onnx.py --checkpoint logs/supermimic/H2SuperMimic/<run>/ckpt_latest.pt
 ```
 
 ### Background training
@@ -48,17 +49,16 @@ disconnects or closing the terminal do not stop it. The log goes to
 `logs/supermimic/train_h2_xpu_<time>.log`, the PID to `logs/supermimic/train_h2_xpu.pid`.
 
 ```bash
-cd /home/maozhong/work/tmp/myUnilab
-scripts/supermimic/train_h2_xpu_nohup.sh                                                  # full run: 50k iterations
+cd ~/work/UniLab
+scripts/supermimic/train_h2_xpu_nohup.sh                                                  # 5.4k-clip set: 50k iterations
 scripts/supermimic/train_h2_xpu_nohup.sh algo.supermimic.schedule.total_iterations=10000  # shorter first run
 
 tail -f logs/supermimic/train_h2_xpu_*.log | grep -v RuntimeWarning   # progress (also after reconnecting)
 tensorboard --logdir logs/supermimic/H2SuperMimic                      # curves
 kill $(cat logs/supermimic/train_h2_xpu.pid)                            # stop
 scripts/supermimic/train_h2_xpu_nohup.sh algo.resume=logs/supermimic/H2SuperMimic/<run>/ckpt_latest.pt  # resume
+scripts/supermimic/train_h2_xpu_nohup.sh task=h2_supermimic/mujoco_xpu_full                             # 65.5k-clip full set, 250k iterations
 ```
-
-The first minute or so goes into `torch.compile`; no log output during that time is expected.
 
 ### Resume and continue training
 
@@ -120,40 +120,108 @@ mkdir -p media/sbs; for f in media/a/*.mp4; do n=$(basename $f); ffmpeg -y -logl
   -c:v libx264 -pix_fmt yuv420p -crf 20 media/sbs/$n; done
 ```
 
-Data: `conf/supermimic/task/h2_supermimic/mujoco.yaml` (and `mujoco_xpu.yaml`) points `env.motion_dirs` at the two
-BONES-SEED H2 folders (1946 + 3515 clips, no overlap, 33 bodies in MuJoCo order, 50 fps).
+### Data
+
+**5.4k-clip set** (`mujoco`, `mujoco_xpu`): 5.4k H2 clips (33 bodies in MuJoCo order, 50 fps), mainly
+basic locomotion and manipulation motions. `env.motion_dirs` in the task YAML lists the NPZ
+directories (the paths there are examples).
+
+**65.5k-clip full set** (`mujoco_xpu_full`): 65.5k retargeted NPZ, trained for 250k iterations. The
+pipeline is G1 BONES-SEED CSV -> clip selection -> G1 -> H2 IK retarget -> NPZ. The two scripts are
+on the `enable_sonic_h2_29dof` branch (not yet on this branch); directories below are examples.
+
+1. **Select** (`select_g1_csv_for_h2.py`): from the ~142k G1 CSVs, drops terrain / furniture / prop /
+   crawl / acrobatic names, applies kinematic gates (pelvis height, torso tilt, root / joint speed,
+   clip length; more permissive for dance / jump / kneel), removes pure emotes, and caps clips per
+   motion (`--max_per_motion`, default 500, mirrors included). `--link_dir` builds a flat symlink
+   directory of the selection. Outputs `selected.txt`, `manifest.csv` (decision and reason per clip)
+   and `summary.txt` into `--output_dir`.
+2. **Retarget** (`g1_csv_to_h2_npz2.py`): task-space IK onto H2, one NPZ per CSV, plus a QC report
+   (foot / hand error, self-penetration, joint velocity).
+
+```bash
+# 1. select (the stats pass is cached in --stats_cache)
+uv run --no-sync scripts/motion/select_g1_csv_for_h2.py \
+    --input ~/work/g1_csv --output_dir ~/work/g1_filter \
+    --stats_cache ~/work/g1_filter/stats.csv \
+    --link_dir ~/work/g1_csv_filtered --workers 8
+
+# 2. retarget G1 -> H2 (detached, low priority)
+mkdir -p ~/work/h2_g1_retarget
+nohup setsid nice -n 10 uv run --no-sync scripts/motion/g1_csv_to_h2_npz2.py \
+    --input ~/work/g1_csv_filtered \
+    --output ~/work/h2_g1_retarget/npz \
+    --ground_all --self_collision --arm_torso_frame --smooth_sigma 1.5 \
+    --align_sole_center --foot_forward_extra 0.025 \
+    --workers 20 --skip_existing \
+    --report ~/work/h2_g1_retarget/report.csv \
+    > ~/work/h2_g1_retarget/retarget.log 2>&1 < /dev/null &
+
+# 3. train (mujoco_xpu_full.yaml: env.motion_dirs -> ~/work/h2_g1_retarget/npz)
+scripts/supermimic/train_h2_xpu_nohup.sh task=h2_supermimic/mujoco_xpu_full
+```
+
+Spot-check a few clips with `scripts/motion/replay_npz.py` before a long run (feet on the floor in
+stance, pelvis neither sinking nor floating). The task config keeps
+`motion_exclude_keywords: [table, _box_]` as an extra name filter on top of the selection.
 
 ## Validation so far
 
-* SuperMimic-trained `h2_mimic_full.onnx` (unchanged) in the UniLab env, 100 random clips of
-  both folders: mean normalised return 0.939, step-weighted 0.898, 0 falls. This checks obs /
-  goal layout, action mapping, physics, reward, terminations and frame timing end to end. Note
-  that this ONNX comes from a larger run (50k+ clips, 200k iterations), not from the reference
-  README's 50k run; use it as a ceiling, not as the baseline of a 50k run.
-* Training results, `mujoco_xpu` (bf16), 400 random clips of the filtered 5408 (seed 0, same set
-  for every row; the reference README's 400-clip set is a different draw):
+* The reference SuperMimic `h2_mimic_full.onnx` (unchanged), trained with mjlab on an RTX 5090 (50k+
+  clips, 200k iterations), evaluated in the UniLab env on 100 random clips of the 5.4k-clip set: mean
+  normalised return 0.939, step-weighted 0.898, 0 falls. This checks obs / goal layout, action mapping,
+  physics, reward, terminations and frame timing end to end. Use it as a ceiling, not as the baseline
+  of a 50k-iteration run.
+* Training results with UniLab on Intel XPU (bf16), benchmark protocol, 400 random clips (seed 0):
 
-  | Policy | Mean | Step-weighted | Falls |
-  |---|---|---|---|
-  | UniLab XPU, 50k iterations | 0.885 | 0.868 | 0 |
-  | UniLab XPU, continued to 100k (`mujoco_xpu_continue100k`) | **0.906** | **0.889** | 0 |
-  | `h2_mimic_full.onnx` (50k+ clips, 200k iterations; ceiling) | 0.939 | 0.922 | 0 |
+  | Policy | Training set | Eval set | Mean | Step-weighted | Falls |
+  |---|---|---|---|---|---|
+  | UniLab XPU, 50k iterations (`mujoco_xpu`) | 5.4k clips | 5.4k-clip set | 0.885 | 0.868 | 0 |
+  | UniLab XPU, continued to 100k (`mujoco_xpu_continue100k`) | 5.4k clips | 5.4k-clip set | 0.906 | 0.889 | 0 |
+  | UniLab B70, 250k iterations (`mujoco_xpu_full`) | 65.5k clips | 65.5k-clip full set | **0.940** | **0.939** | 0 |
+  | mjlab RTX 5090 `h2_mimic_full.onnx` (200k iterations; ceiling) | 50k+ clips | 5.4k-clip set | 0.939 | 0.922 | 0 |
 
-  50k -> 100k: +0.022 per clip on average (333 of 400 clips better), train_ret 0.742 -> 0.762,
-  WM nse1 0.0071 -> 0.0063, imag_ret 2.666 -> 2.738. The weakest clips are fast dances (hiphop,
-  vouge, slide; 0.56-0.66 at 100k), as in the reference. A fine-tune with fp32 instead of bf16 MLP
-  matmuls gave the same results as bf16, so bf16 is not a precision limit here.
+  The 5.4k rows and the ONNX row share one clip set. The full-set row is a different draw (400 clips
+  of the 65.5k-clip set, 0.82 h of motion) and the reference README's 400-clip set is another one, so
+  compare rows across clip sets with care.
+
+  5.4k-clip set, 50k -> 100k: +0.022 per clip on average (333 of 400 clips better), train_ret
+  0.742 -> 0.762, WM nse1 0.0071 -> 0.0063, imag_ret 2.666 -> 2.738. The weakest clips are fast
+  dances (hiphop, vouge, slide; 0.56-0.66 at 100k), as in the reference. A fine-tune with fp32
+  instead of bf16 MLP matmuls gave the same results as bf16, so bf16 is not a precision limit here.
 * Sim throughput (12-core laptop CPU, mujoco backend): 4096 envs 0.118 s/step, 1024 envs
   0.035 s/step. The env simulates a collision-only copy of the scene
   (`strip_visual_meshes: true`: no visual meshes / skybox, collision meshes reduced to their
   convex-hull vertices; 187 MB -> 2 MB per env model, which the backend clones per env because
   of the friction / COM randomisation). Set it to false for rendering.
-* Intel XPU (Core Ultra X7 358H iGPU, `mujoco_xpu` profile, full data, 4096 envs): 0.65-0.71 it/s
+* Intel XPU (Core Ultra X7 358H iGPU, `mujoco_xpu` profile, 5.4k clips, 4096 envs, before optimization):0.65-0.71 it/s
   over a full run (sim 0.15 s, world-model update ~1.1 s, policy update ~2.1 s, 0.4 updates per
-  iteration), about 21 h for 50k iterations; ~24 GB of the 30 GB system RAM in use (iGPU shares
-  it). With fp32 MLP matmuls: ~0.39 it/s. bf16 versus
-  fp32 MLP matmuls on identical replay data: WM eval nse1 0.0810 vs 0.0813, nse8 0.165 vs 0.164,
-  2.7x faster. 
+  iteration), about 21 h for 50k iterations; ~24 GB of the 30 GB system RAM in use (the iGPU shares
+  it). With fp32 MLP matmuls: ~0.39 it/s. bf16 versus fp32 MLP matmuls on identical replay data:
+  WM eval nse1 0.0810 vs 0.0813, nse8 0.165 vs 0.164, 2.7x faster.
+
+### Full-set run (`mujoco_xpu_full`, Arc Pro B70, 4096 envs, batch 2048, bf16, pipeline)
+
+65.5k clips, 250 000 iterations (99 984 updates, checkpoint every 10k), one uninterrupted run.
+
+| Item | Value |
+|---|---|
+| Wall time | 23.0 h for 250k iterations |
+| Throughput | ~3.0 it/s |
+| Per-iteration time | ~0.33 s |
+| Console timers `t sim/wm/pi` (per 50-iteration window, concurrent) | ~8.3 / 7.6 / 8.6 s |
+| Memory | ~16 GB |
+| Final train_ret | 0.789 (n = 1895 episodes) |
+| Final WM eval | nse1 0.0053, nse8 ~0.008 |
+| Final imag_ret / surv | 2.914 / 1.000 |
+| Final lr | 6.0e-6 |
+
+Evaluation of `ckpt_0250000.pt` (`eval_benchmark.py --sample 400`, seed 0): mean normalised return
+0.940, step-weighted 0.939, 0 falls (see the table above). The weakest of the 400 clips are fast
+gangnam / hip-hop dances (0.73-0.79), `kneeling_stop` (0.734) and jog-with-turn clips (0.77-0.79). On
+18 hand-picked showcase clips (dances, jumps, walking, household motions) all clips completed with a
+mean return of ~0.90; the lowest were frog_jump 0.767, charleston_walk 0.791, latino_kick 0.816 and
+one_leg_jumping 0.819.
 
 ### XPU throughput notes (Arc Pro B70, 8192 envs, bf16, Xeon w5-3435X)
 
@@ -180,8 +248,8 @@ FLOPs: update time was flat from batch 1024 to 2048. Changes, measured on the sa
 
 Batch 2048, UTD 0.4, H = 32 for all columns. Panther Lake is the unoptimized baseline; the B70 runs
 include the optimizations above. The 5090 column is the GR2 run from `GR2_TRAINING_README.md` of
-SuperMimic-Reproduced (mjlab / MuJoCo Warp, GPU simulation, 51.7 k clips); the two XPU columns run
-H2 with MuJoCo on the CPU and 5.4 k clips, so this is not a like-for-like comparison.
+SuperMimic-Reproduced (mjlab / MuJoCo Warp, GPU simulation, 51.7k clips); the two XPU columns run
+H2 with MuJoCo on the CPU and 5.4k clips, so this is not a like-for-like comparison.
 
 | | Panther Lake iGPU | Arc Pro B70, 4096 envs | Arc Pro B70, 8192 envs | RTX 5090, 4096 envs |
 |---|---|---|---|---|
