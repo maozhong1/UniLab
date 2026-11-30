@@ -45,6 +45,15 @@ sync-xpu:
 	uv sync --extra mujoco --extra motrix --no-install-package torch
 	uv pip install torch==2.7.0 --torch-backend xpu
 
+# Multi-XPU data parallel (oneCCL). Versions are pinned to torch 2.7.0+xpu: oneccl>=2021.15 needs a
+# newer libsycl than torch bundles, and the bindings' XPU part links IPEX. --no-deps keeps torch intact.
+.PHONY: sync-xpu-ccl
+sync-xpu-ccl:
+	uv pip install --no-deps "oneccl_bind_pt==2.7.0+xpu" "intel_extension_for_pytorch==2.7.10+xpu" \
+		--extra-index-url https://pytorch-extension.intel.com/release-whl/stable/xpu/us/
+	uv pip install --no-deps impi-rt "oneccl==2021.14.1"
+	uv pip install mkl-dpcpp==2025.0.1 dpcpp-cpp-rt==2025.0.4 ruamel.yaml psutil
+
 .PHONY: format
 format:
 	uv run ruff format
