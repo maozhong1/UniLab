@@ -1,4 +1,4 @@
-"""Synchronous gradient averaging across data-parallel ranks.
+"""Synchronous gradient averaging across data-parallel ranks (NCCL on CUDA, oneCCL on XPU).
 
 Multi-GPU data-parallel off-policy training runs one independent
 learner+collector pair per rank (see ``dp_launcher.py``). The runner broadcasts
@@ -88,6 +88,20 @@ class DpParameterSync:
             os.environ.setdefault("NCCL_SHM_DISABLE", "1")
         if self.backend == "nccl" and self.device is not None and self.device.type == "cuda":
             torch.cuda.set_device(self.device)
+        if self.backend == "ccl":
+            # Intel oneCCL (XPU). IPEX must be imported before the bindings so the
+            # XPU dispatch key is registered; the process must also be launched
+            # under ``mpirun`` (PMI bootstrap), see ``launch_mpirun_workers``.
+            # Imported here, never at module import: IPEX overrides some ATen XPU
+            # kernels, so the single-card path must not pay for it.
+            import os
+
+            import intel_extension_for_pytorch  # noqa: F401
+            import oneccl_bindings_for_pytorch  # noqa: F401
+
+            os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+            if self.device is not None and self.device.type == "xpu":
+                torch.xpu.set_device(self.device)
         dist.init_process_group(
             backend=self.backend,
             init_method=f"file://{self.rendezvous_path}",

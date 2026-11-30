@@ -549,3 +549,21 @@ def test_dp_topology_validates_on_two_gpu_host():
     devices = resolve_dp_topology([0, 1])
     assert devices == (0, 1)
     validate_dp_launchable(devices)
+
+
+def test_current_mpi_rank_defaults_and_reads_pmi(monkeypatch: pytest.MonkeyPatch):
+    from unilab.ipc.dp_launcher import current_mpi_rank, current_mpi_world_size
+
+    monkeypatch.delenv("PMI_RANK", raising=False)
+    monkeypatch.delenv("PMI_SIZE", raising=False)
+    assert (current_mpi_rank(), current_mpi_world_size()) == (0, 1)
+    monkeypatch.setenv("PMI_RANK", "3")
+    monkeypatch.setenv("PMI_SIZE", "4")
+    assert (current_mpi_rank(), current_mpi_world_size()) == (3, 4)
+
+
+def test_launch_mpirun_workers_needs_two_devices():
+    from unilab.ipc.dp_launcher import launch_mpirun_workers
+
+    with pytest.raises(ValueError, match="at least two"):
+        launch_mpirun_workers((0,), script_path="x.py", argv=[], log_dir="/tmp/x")

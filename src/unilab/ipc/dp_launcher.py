@@ -256,6 +256,87 @@ def launch_torchrun_workers(
         raise RuntimeError(f"torchrun workers failed with exit code {completed.returncode}")
 
 
+def current_mpi_rank() -> int:
+    """Global rank assigned by ``mpirun`` (PMI); 0 outside an MPI launch."""
+    return int(os.environ.get("PMI_RANK", "0"))
+
+
+def current_mpi_world_size() -> int:
+    """World size assigned by ``mpirun`` (PMI); 1 outside an MPI launch."""
+    return int(os.environ.get("PMI_SIZE", "1"))
+
+
+def validate_xpu_dp_launchable(devices: tuple[int, ...]) -> None:
+    """Fail fast at launch time when the host lacks any requested XPU device."""
+    import torch
+
+    xpu = getattr(torch, "xpu", None)
+    device_count = int(xpu.device_count()) if xpu is not None and xpu.is_available() else 0
+    missing = [index for index in devices if index >= device_count]
+    if missing:
+        raise ValueError(
+            f"training.devices={list(devices)} requires XPU device index(es) {missing}, "
+            f"but torch.xpu.device_count()={device_count}"
+        )
+
+
+def launch_mpirun_workers(
+    devices: tuple[int, ...],
+    *,
+    script_path: str | os.PathLike[str],
+    argv: Sequence[str],
+    log_dir: str,
+) -> None:
+    """Launch one oneCCL worker per XPU device under the venv's Intel ``mpirun``.
+
+    oneCCL bootstraps through MPI/PMI, so (unlike the CUDA path) workers cannot be
+    started by torchrun or a file rendezvous alone. Every worker re-enters the
+    regular training script with the original Hydra arguments; ``PMI_RANK`` selects
+    its device (``xpu:{devices[rank]}``) and ``UNILAB_DP_LOG_DIR`` supplies the one
+    rank-0-owned run directory. Requires ``oneccl-bind-pt``, ``oneccl==2021.14.x``,
+    ``intel_extension_for_pytorch`` and ``impi-rt`` (see ``make sync-xpu-ccl``).
+    """
+    if len(devices) < 2:
+        raise ValueError("launch_mpirun_workers requires at least two XPU devices")
+    validate_xpu_dp_launchable(devices)
+
+    prefix = Path(sys.prefix)
+    mpirun = prefix / "bin" / "mpirun"
+    if not mpirun.exists():
+        raise RuntimeError(
+            f"{mpirun} not found: XPU data parallelism needs the oneCCL stack "
+            "(run `make sync-xpu-ccl`)"
+        )
+    launch_env = os.environ.copy()
+    lib_dir = str(prefix / "lib")
+    launch_env["LD_LIBRARY_PATH"] = os.pathsep.join(
+        p for p in (lib_dir, launch_env.get("LD_LIBRARY_PATH")) if p
+    )
+    launch_env["PATH"] = os.pathsep.join((str(prefix / "bin"), launch_env.get("PATH", "")))
+    launch_env.setdefault("I_MPI_ROOT", str(prefix / "opt" / "mpi"))
+    # CPU affinity belongs to UniLab (``resolve_collector_cpu_ids`` -> env ``cpu_ids``); MPI's
+    # default per-rank pinning would make those ids "not available to this process".
+    launch_env.setdefault("I_MPI_PIN", "0")
+    launch_env.setdefault("CCL_LOG_LEVEL", "error")  # silence the PCIe-topology warning spam
+    launch_env[UNILAB_DP_LOG_DIR] = str(log_dir)
+    command = [
+        str(mpirun),
+        "-n",
+        str(len(devices)),
+        sys.executable,
+        str(Path(script_path).resolve()),
+        *argv,
+    ]
+    print(
+        f"Launching data parallel training on XPU devices {list(devices)} "
+        f"with {len(devices)} oneCCL workers.",
+        flush=True,
+    )
+    completed = subprocess.run(command, env=launch_env, check=False)
+    if completed.returncode != 0:
+        raise RuntimeError(f"mpirun workers failed with exit code {completed.returncode}")
+
+
 def resolve_dp_rank_device(devices: tuple[int, ...] | None, rank: int) -> str | None:
     """Return ``cuda:<index>`` for one configured rank, or None for auto selection."""
     if devices is None:
