@@ -71,6 +71,9 @@ def main(cfg: DictConfig) -> None:
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     log_root = Path(cfg.training.log_dir) if cfg.training.log_dir else get_log_root(ROOT_DIR, cfg)
     log_dir = log_root / str(cfg.training.task_name) / f"{timestamp}_{cfg.training.sim_backend}"
+    dp_backend = str(OmegaConf.select(cfg, "training.dp_backend", default="ccl"))
+    if dp_backend not in ("ccl", "xccl"):
+        raise ValueError(f"training.dp_backend must be 'ccl' or 'xccl', got {dp_backend!r}")
     if devices is not None and len(devices) > 1 and world_size == 1:
         # Parent: only composes config and hands over to mpirun; workers rebuild everything.
         launch_mpirun_workers(
@@ -105,7 +108,7 @@ def main(cfg: DictConfig) -> None:
             world_size=world_size,
             rank=rank,
             rendezvous_path=resolve_dp_rendezvous_path(str(log_dir), rank=rank),
-            backend="ccl",
+            backend=dp_backend,
             device=device,
         )
     env = create_env(cfg, num_envs=int(cfg.algo.num_envs), env_cfg_override=env_override)

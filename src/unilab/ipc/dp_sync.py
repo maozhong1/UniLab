@@ -88,6 +88,10 @@ class DpParameterSync:
             os.environ.setdefault("NCCL_SHM_DISABLE", "1")
         if self.backend == "nccl" and self.device is not None and self.device.type == "cuda":
             torch.cuda.set_device(self.device)
+        if self.backend == "xccl":
+            # PyTorch-native XCCL (torch >= 2.8): no IPEX / bindings import, no mpirun needed.
+            if self.device is not None and self.device.type == "xpu":
+                torch.xpu.set_device(self.device)
         if self.backend == "ccl":
             # Intel oneCCL (XPU). IPEX must be imported before the bindings so the
             # XPU dispatch key is registered; the process must also be launched
