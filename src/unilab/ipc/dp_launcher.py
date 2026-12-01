@@ -166,6 +166,58 @@ def resolve_collector_cpu_ids(
     return list(range(rank * size, rank * size + size))
 
 
+def resolve_reserved_cpu_ids(
+    world_size: int,
+    rank: int,
+    explicit: Any = None,
+    collector_cpu_ids: list[int] | None = None,
+) -> tuple[int, int] | None:
+    """Resolve this rank's reserved ``(learner_cpu, main_cpu)`` pair, or None for no pinning.
+
+    The collector's pinned MuJoCo workers keep every logical CPU busy, and the unpinned learner
+    and main threads (both kernel-launch bound on XPU) then get preempted; reserving CPUs that no
+    collector worker uses keeps them fast. ``explicit`` (config ``training.dp_reserved_cpu_ids``)
+    holds one segment per rank: ``[learner_cpu, main_cpu]``, or a single id used for both. Segments
+    must number exactly ``world_size``, hold one or two non-negative ints, not overlap each other,
+    and not overlap ``collector_cpu_ids``. ``None`` / empty disables the feature.
+    """
+    if explicit is None or len(explicit) == 0 or int(world_size) <= 1:
+        return None
+    world_size, rank = int(world_size), int(rank)
+    if rank < 0 or rank >= world_size:
+        raise ValueError(f"data-parallel rank {rank} is out of range for world_size={world_size}")
+    segments: list[list[int]] = [list(segment) for segment in explicit]
+    if len(segments) != world_size:
+        raise ValueError(
+            f"training.dp_reserved_cpu_ids must provide exactly world_size={world_size} "
+            f"segments, got {len(segments)}"
+        )
+    seen: set[int] = set()
+    for segment in segments:
+        if len(segment) not in (1, 2):
+            raise ValueError(
+                "training.dp_reserved_cpu_ids segments must be [learner_cpu, main_cpu] or "
+                f"[cpu], got {segments!r}"
+            )
+        for cpu_id in segment:
+            if isinstance(cpu_id, bool) or not isinstance(cpu_id, int) or cpu_id < 0:
+                raise ValueError(
+                    f"training.dp_reserved_cpu_ids entries must be non-negative integers, "
+                    f"got {cpu_id!r}"
+                )
+        for cpu_id in set(segment):
+            if cpu_id in seen:
+                raise ValueError(f"training.dp_reserved_cpu_ids segments overlap on CPU {cpu_id}")
+            seen.add(cpu_id)
+    mine = segments[rank]
+    clash = set(mine) & set(collector_cpu_ids or ())
+    if clash:
+        raise ValueError(
+            f"training.dp_reserved_cpu_ids {sorted(clash)} overlap this rank's collector CPUs"
+        )
+    return mine[0], mine[-1]
+
+
 def validate_dp_launchable(devices: tuple[int, ...]) -> None:
     """Fail fast at launch time when the host lacks any requested CUDA device."""
     import torch

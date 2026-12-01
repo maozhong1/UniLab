@@ -63,6 +63,7 @@ training:
   device: null  # cuda / xpu / cpu; auto when null
   devices: null  # e.g. [0,1,2,3]: multi-XPU data parallel (oneCCL), one rank per device
   dp_backend: ccl  # ccl (torch 2.7 + IPEX + oneccl-bind-pt, via mpirun) | xccl (torch >= 2.8 native)
+  dp_reserved_cpu_ids: null  # optional per-rank [learner_cpu, main_cpu] outside the collector CPUs, e.g. [[3,19],[7,23]]
   dp_collector_cpu_ids: null  # optional per-rank CPU id lists; default: equal contiguous blocks
   log_root: null
   log_dir: null

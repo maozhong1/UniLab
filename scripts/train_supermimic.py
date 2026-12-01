@@ -35,6 +35,7 @@ from unilab.ipc.dp_launcher import (
     resolve_collector_cpu_ids,
     resolve_dp_rendezvous_path,
     resolve_dp_topology,
+    resolve_reserved_cpu_ids,
 )
 from unilab.ipc.dp_sync import DpParameterSync
 from unilab.training import create_env, ensure_registries, get_log_root
@@ -95,6 +96,7 @@ def main(cfg: DictConfig) -> None:
     )
     env_override.setdefault("seed", int(cfg.algo.supermimic.seed) + rank)
     dp_sync = None
+    reserved_cpu_ids = None
     if world_size > 1:
         # Each rank's MuJoCo pool owns a disjoint CPU block instead of all ranks oversubscribing.
         cpu_ids = resolve_collector_cpu_ids(
@@ -104,6 +106,12 @@ def main(cfg: DictConfig) -> None:
             OmegaConf.select(cfg, "training.dp_collector_cpu_ids", default=None),
         )
         env_override.setdefault("cpu_ids", cpu_ids)
+        reserved_cpu_ids = resolve_reserved_cpu_ids(
+            world_size,
+            rank,
+            OmegaConf.select(cfg, "training.dp_reserved_cpu_ids", default=None),
+            collector_cpu_ids=cpu_ids,
+        )
         dp_sync = DpParameterSync(
             world_size=world_size,
             rank=rank,
@@ -113,7 +121,13 @@ def main(cfg: DictConfig) -> None:
         )
     env = create_env(cfg, num_envs=int(cfg.algo.num_envs), env_cfg_override=env_override)
     runner = SuperMimicRunner(
-        env, algo_cfg(cfg), device, log_dir, resume=cfg.algo.resume, dp_sync=dp_sync
+        env,
+        algo_cfg(cfg),
+        device,
+        log_dir,
+        resume=cfg.algo.resume,
+        dp_sync=dp_sync,
+        reserved_cpu_ids=reserved_cpu_ids,
     )
     runner.run()
 

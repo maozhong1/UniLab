@@ -567,3 +567,43 @@ def test_launch_mpirun_workers_needs_two_devices():
 
     with pytest.raises(ValueError, match="at least two"):
         launch_mpirun_workers((0,), script_path="x.py", argv=[], log_dir="/tmp/x")
+
+
+# ---------------------------------------------------------------------------
+# resolve_reserved_cpu_ids
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_reserved_cpu_ids_disabled_returns_none():
+    from unilab.ipc.dp_launcher import resolve_reserved_cpu_ids
+
+    assert resolve_reserved_cpu_ids(4, 0, None) is None
+    assert resolve_reserved_cpu_ids(4, 0, []) is None
+    assert resolve_reserved_cpu_ids(1, 0, [[3, 19]]) is None
+
+
+def test_resolve_reserved_cpu_ids_picks_this_ranks_pair():
+    from unilab.ipc.dp_launcher import resolve_reserved_cpu_ids
+
+    explicit = [[3, 19], [7, 23]]
+    assert resolve_reserved_cpu_ids(2, 0, explicit) == (3, 19)
+    assert resolve_reserved_cpu_ids(2, 1, explicit, collector_cpu_ids=[4, 5, 6]) == (7, 23)
+    assert resolve_reserved_cpu_ids(2, 0, [[3], [7]]) == (3, 3)
+
+
+@pytest.mark.parametrize(
+    "explicit, collector",
+    [
+        ([[3, 19]], None),  # wrong segment count for world_size=2
+        ([[3, 19], [7, 8, 9]], None),  # too many ids in a segment
+        ([[3, 19], []], None),  # empty segment
+        ([[3, 19], [19, 23]], None),  # overlap across ranks
+        ([[3, -1], [7, 23]], None),  # negative id
+        ([[3, 19], [7, 23]], [19, 20]),  # overlaps this rank's collector CPUs
+    ],
+)
+def test_resolve_reserved_cpu_ids_rejects_invalid(explicit, collector):
+    from unilab.ipc.dp_launcher import resolve_reserved_cpu_ids
+
+    with pytest.raises(ValueError):
+        resolve_reserved_cpu_ids(2, 0, explicit, collector_cpu_ids=collector)

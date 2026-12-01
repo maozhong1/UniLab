@@ -20,6 +20,8 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
+from unilab.utils.cpu_affinity import pin_current_thread
+
 from .heads import AnalyticHeads, TrackingRewardCfg
 from .kinematics import HumanoidKinematics
 from .motion_library import MotionLibrary
@@ -160,8 +162,12 @@ class SuperMimicRunner:
         log_dir: str | Path,
         resume: str | Path | None = None,
         dp_sync: DpParameterSync | None = None,
+        reserved_cpu_ids: tuple[int, int] | None = None,
     ):
         self.env, self.cfg = env, cfg
+        # ``(learner_cpu, main_cpu)``: CPUs no collector worker uses. Applied at the end of
+        # construction (the env's pinned worker pool must exist first): main thread -> main_cpu, learner thread -> learner_cpu.
+        self._reserved_cpu_ids = reserved_cpu_ids
         self.device = torch.device(device)
         # Data parallel: one runner per rank, each with its own envs / replay buffer; gradients
         # are averaged across ranks before every optimizer step. Only rank 0 writes outputs.
@@ -226,6 +232,8 @@ class SuperMimicRunner:
         if resume is not None:
             self.load(resume)
         self._sync_actor()
+        if self._reserved_cpu_ids is not None:
+            pin_current_thread((self._reserved_cpu_ids[1],))
 
     def _init_data_parallel(self, dp: DpParameterSync) -> None:
         """Join the process group, align every rank on rank 0's weights, hook gradient averaging."""
@@ -330,6 +338,8 @@ class SuperMimicRunner:
 
     def _learner_loop(self) -> None:
         try:
+            if self._reserved_cpu_ids is not None:
+                pin_current_thread((self._reserved_cpu_ids[0],))
             while True:
                 with self._cv:
                     self._cv.wait_for(lambda: self._stop or self.num_updates < self._target_updates)
