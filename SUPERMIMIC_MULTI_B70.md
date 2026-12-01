@@ -21,6 +21,12 @@ Data collection (MuJoCo) stays on the CPU, so CPU cores are split between ranks:
 machine we pass explicit per-rank lists that follow physical cores (a core and its hyper-thread
 sibling `cpuN` / `cpuN+16` belong to the same rank, see the commands below).
 
+`training.dp_collector_cpu_ids` only pins the MuJoCo **worker** threads. The main thread (policy
+forward, buffer writes) and the learner thread (world-model / policy updates, kernel-launch bound
+on XPU) are not pinned, so they get preempted by the busy workers. `training.dp_reserved_cpu_ids`
+(one `[learner_cpu, main_cpu]` pair per rank, disjoint from every collector list) pins them to CPUs
+that no worker uses; see section 4 and the measurements in section 5.
+
 Supported backends (`training.dp_backend`):
 
 | backend | stack | notes |
@@ -112,6 +118,22 @@ export ZE_AFFINITY_MASK=0,1,2,3 VIRTUAL_ENV=/tmp/venv214 PATH=/tmp/venv214/bin:$
   'training.dp_collector_cpu_ids=[[0,1,2,3,16,17,18,19],[4,5,6,7,20,21,22,23],[8,9,10,11,24,25,26,27],[12,13,14,15,28,29,30,31]]'
 ```
 
+### 4 cards with reserved learner / main-thread CPUs (fastest measured)
+
+Each rank gets 4 physical cores (`cpuN` and its hyper-thread `cpuN+16`): three for the collector
+workers, the fourth physical core is reserved: its first hyper-thread for the learner thread, its second for
+the main thread (pairs `[3,19]`, `[7,23]`, `[11,27]`, `[15,31]` below).
+
+```bash
+/tmp/venv214/bin/python scripts/train_supermimic.py task=h2_supermimic/mujoco_xpu_full \
+  'training.devices=[0,1,2,3]' training.dp_backend=xccl training.log_dir=/tmp/sm_dp0123_r \
+  'training.dp_collector_cpu_ids=[[0,1,2,16,17,18],[4,5,6,20,21,22],[8,9,10,24,25,26],[12,13,14,28,29,30]]' \
+  'training.dp_reserved_cpu_ids=[[3,19],[7,23],[11,27],[15,31]]' \
+  algo.num_envs=2048 algo.supermimic.wm_trainer.batch_size=1024
+```
+
+(`[learner_cpu, main_cpu]` per rank; same environment variables as above.)
+
 For quick throughput tests append
 `algo.supermimic.schedule.total_iterations=1500 algo.supermimic.schedule.checkpoint_interval=1000000`.
 
@@ -129,6 +151,8 @@ and critic updates (learner thread). `dp-sync` = time spent in gradient collecti
 | 2 cards | 2.7 | oneCCL | 0.45 | 14.0 / 88.5 / 22.7 | 153 ms | 8192 | ~3.7k |
 | 2 cards | 2.14 | xccl | 2.24 | 10.3 / 11.3 / 10.7 | ~2.5 ms | 8192 | ~18.3k |
 | 4 cards | 2.14 | xccl | 1.75 | 15.5 / 16.4 / 11.5 | ~6-10 ms | 16384 | ~28.7k |
+| 4 cards, 4096 envs + batch 2048 per rank, reserved learner/main CPUs | 2.14 | xccl | 2.26 | 19.5 / 7.3 / 12.9 | ~2-3 ms | 16384 | ~37.0k |
+| 4 cards, **2048 envs + batch 1024 per rank**, reserved learner/main CPUs | 2.14 | xccl | **2.75** | 10.9 / 6.8 / 11.2 | ~2 ms | 8192 | ~22.5k |
 | 4 cards, 1024 envs + batch 512 per rank (speed-only, same totals as 1 card) | 2.14 | xccl | 2.4 | 4.8 / 8.9 / 11.4 | ~4-5 ms | 4096 | ~9.9k |
 
 Notes:
@@ -153,6 +177,13 @@ Notes:
   windows (2.10 -> 2.35 -> 2.43 it/s), so treat 2.4 as approximate. Data parallelism only pays off
   here when it is used to consume more data / a larger batch per wall-clock second, not to speed up
   the same training.
+- **Reserved CPUs.** The default 4-card run is learner bound and its `wm` time doubles (7.7 s to
+  16.4 s) because the unpinned learner thread competes with 32 pinned collector workers on 32
+  logical CPUs. Reserving one physical core per rank for the learner and main threads brings `wm`
+  back to ~7 s and raises the 4096-env/rank run from 1.75 to 2.26 it/s; with 2048 envs per rank
+  (world-model batch 1024, i.e. effective 4096; policy batch left at 4096 per rank) the collector
+  is no longer a bottleneck either and the run reaches 2.75 it/s, 91% of the single card while
+  using 2x the environments.
 - The first 50-iteration window contains `torch.compile` warm-up and is not representative.
 
 ## 6. Known limits
