@@ -355,6 +355,9 @@ class _FakeDp:
         assert any(p.grad is not None for p in parameters)
         self.allreduce_calls += 1
 
+    def take_gradient_sync_metrics(self):
+        return 0.0, 0
+
     def close(self):
         self.closed = True
 

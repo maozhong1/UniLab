@@ -535,12 +535,19 @@ class SuperMimicRunner:
         for k, v in (env_log or {}).items():
             w.add_scalar(k, v, it)
         den = max(agg_n, 1)
+        comm = ""
+        if self.dp_sync is not None:
+            # Gradient all-reduce time on this rank over the window (runs inside the wm / pi
+            # timers above, so it is part of them, not an extra phase).
+            comm_s, comm_n = self.dp_sync.take_gradient_sync_metrics()
+            w.add_scalar("time/dp_sync_s_per_iter", comm_s / sch.log_interval, it)
+            comm = f" | dp-sync {comm_s:.1f}s/{comm_n} calls"
         print(
             f"it {it} | {elapsed / 3600:.2f} h | {sch.log_interval / max(time.time() - last_log, 1e-9):.2f} it/s | updates {self.num_updates} | "
             f"train_ret {tr:.3f} (n={len(finished_returns)}) | "
             f"wm nse1 {agg.get('wm/nse_1step', float('nan')) / den:.4f} nse{self.cfg.wm_trainer.window} {(float(err[-1]) if err is not None else float('nan')):.4f} | "
             f"imag_ret {agg.get('policy/imag_return_undisc', float('nan')) / den:.3f} surv {agg.get('policy/imag_survival_H', float('nan')) / den:.3f} | "
             f"lr {agg.get('lr', float('nan')):.2e} | "
-            f"t sim/wm/pi {timers['sim']:.1f}/{timers['wm']:.1f}/{timers['policy']:.1f}s",
+            f"t sim/wm/pi {timers['sim']:.1f}/{timers['wm']:.1f}/{timers['policy']:.1f}s{comm}",
             flush=True,
         )
