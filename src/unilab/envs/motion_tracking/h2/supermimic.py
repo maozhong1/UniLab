@@ -185,6 +185,17 @@ class SuperMimicDomainRandCfg:
 
 
 @dataclass
+class SuperMimicActionDelayCfg:
+    """Random actuation delay (SONIC style): for the first ``d`` physics substeps of a control
+    step the previous control target is still applied; ``d`` is drawn per env per episode,
+    uniformly from the integer substeps covering ``delay_ms_range`` (clipped to ``sim_substeps``).
+    """
+
+    enabled: bool = False
+    delay_ms_range: tuple[float, float] = (5.0, 20.0)
+
+
+@dataclass
 class SuperMimicResetNoiseCfg:
     enabled: bool = True
     pose: tuple[tuple[float, float], ...] = (
@@ -262,6 +273,7 @@ class H2SuperMimicCfg(G1BaseCfg):
     sampler: ReturnSamplerCfg = field(default_factory=ReturnSamplerCfg)
     reset_noise: SuperMimicResetNoiseCfg = field(default_factory=SuperMimicResetNoiseCfg)
     domain_rand: SuperMimicDomainRandCfg = field(default_factory=SuperMimicDomainRandCfg)  # type: ignore[assignment]
+    action_delay: SuperMimicActionDelayCfg = field(default_factory=SuperMimicActionDelayCfg)
     reward: SuperMimicRewardCfg = field(default_factory=SuperMimicRewardCfg)
     seed: int | None = None
 
@@ -557,6 +569,16 @@ class H2SuperMimicEnv(G1BaseEnv):
             if cfg.obs_noise
             else np.zeros(self.obs_frame_dim, dtype=np.float32)
         )
+        # Actuation delay: substeps (per env, per episode) that still apply the previous target.
+        ad = cfg.action_delay
+        self._delay_lo = int(round(ad.delay_ms_range[0] / (cfg.sim_dt * 1000.0)))
+        self._delay_hi = min(
+            int(round(ad.delay_ms_range[1] / (cfg.sim_dt * 1000.0))), cfg.sim_substeps
+        )
+        if ad.enabled and not 0 <= self._delay_lo <= self._delay_hi:
+            raise ValueError(f"invalid action_delay.delay_ms_range {ad.delay_ms_range}")
+        self.action_delay_substeps = np.zeros(n, dtype=np.int64)
+        self._prev_ctrl = np.broadcast_to(self.default_joint_pos, (n, nj)).astype(np.float32).copy()
         # Snapshots of the step that just finished, taken before auto-reset (for the replay buffer).
         self.sm_state_pre_reset = np.zeros((n, self.state_dim), dtype=np.float32)
         self.sm_frame_pre_reset = np.zeros(n, dtype=np.int64)
@@ -640,6 +662,20 @@ class H2SuperMimicEnv(G1BaseEnv):
             + self.sm_executed_action * self._action_scale
             - self.encoder_bias
         )
+
+    def _step_physics(self, ctrl: np.ndarray) -> dict[str, Any] | None:
+        if not self._cfg.action_delay.enabled:
+            return super()._step_physics(ctrl)
+        ctrl = np.asarray(ctrl)
+        timing: dict[str, float] = {}
+        result: dict[str, Any] | None = None
+        for k in range(self._cfg.sim_substeps):
+            sub_ctrl = np.where((k < self.action_delay_substeps)[:, None], self._prev_ctrl, ctrl)
+            result = self._backend.step(sub_ctrl.astype(ctrl.dtype, copy=False), 1)
+            for name, v in ((result or {}).get("timing") or {}).items():
+                timing[name] = timing.get(name, 0.0) + float(v)
+        self._prev_ctrl[:] = ctrl
+        return {"timing": timing} if timing else result
 
     # ------------------------------------------------------------------ observation
 
@@ -795,6 +831,11 @@ class H2SuperMimicEnv(G1BaseEnv):
 
         self.action[env_ids] = 0.0
         self.prev_action[env_ids] = 0.0
+        self._prev_ctrl[env_ids] = q  # new episode starts holding the reset pose
+        if cfg.action_delay.enabled:
+            self.action_delay_substeps[env_ids] = self._rng.integers(
+                self._delay_lo, self._delay_hi + 1, size=m
+            )
         zeros = np.zeros((m, self.num_joints), dtype=np.float32)
         return ResetPlan(
             env_ids=env_ids,

@@ -332,3 +332,25 @@ def test_runner_smoke(clips, tmp_path):
     runner.run()
     assert runner.num_updates > 0
     assert (tmp_path / "ckpt_latest.pt").exists()
+
+
+def test_action_delay_substeps(clips):
+    base = dict(sampling_mode="start", reset_noise={"enabled": False}, action_noise_std=0.0)
+    a = np.full((4, 29), 0.5, np.float32)
+
+    def run(**over):
+        env = _make_env(clips, **base, **over)
+        env.init_state()
+        return env, env.step(a)
+
+    env0, st0 = run()
+    envd, _ = run(action_delay={"enabled": True, "delay_ms_range": [5.0, 20.0]})
+    assert envd.action_delay_substeps.min() >= 1 and envd.action_delay_substeps.max() <= 4
+    # full-step delay (4 substeps) applies the previous target for the whole step: the first
+    # step keeps the reset pose, so the joints must differ from the undelayed run.
+    envf, stf = run(action_delay={"enabled": True, "delay_ms_range": [20.0, 20.0]})
+    assert (envf.action_delay_substeps == 4).all()
+    assert not np.allclose(envf.sm_state()[:, 7:36], env0.sm_state()[:, 7:36], atol=1e-6)
+    # disabled == default behaviour
+    envo, _ = run(action_delay={"enabled": False})
+    np.testing.assert_array_equal(envo.sm_state(), env0.sm_state())

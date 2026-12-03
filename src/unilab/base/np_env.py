@@ -169,6 +169,10 @@ class NpEnv(ABEnv):
         self._clear_step_final_observation()
         return self._state
 
+    def _step_physics(self, ctrl: np.ndarray) -> dict | None:
+        """Advance physics by one control step; envs may override to vary ctrl per substep."""
+        return self._backend.step(ctrl, self._cfg.sim_substeps)
+
     def step(self, actions: np.ndarray) -> NpEnvState:
         step_t0 = time.perf_counter()
 
@@ -196,7 +200,7 @@ class NpEnv(ABEnv):
                 )
 
         t0 = time.perf_counter()
-        backend_result = self._backend.step(ctrl, self._cfg.sim_substeps)
+        backend_result = self._step_physics(ctrl)
         step_core_time = time.perf_counter() - t0
 
         t0 = time.perf_counter()

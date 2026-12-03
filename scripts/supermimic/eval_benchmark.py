@@ -48,6 +48,17 @@ def main() -> None:
     )
     p.add_argument("--num-envs", type=int, default=256)
     p.add_argument("--device", type=str, default="cpu")
+    p.add_argument(
+        "--action-delay",
+        action="store_true",
+        help="enable random actuation delay (5-20 ms, per episode) in the eval env",
+    )
+    p.add_argument(
+        "--delay-ms",
+        type=float,
+        default=None,
+        help="fixed actuation delay in ms (multiples of sim_dt); 0 disables. Overrides --action-delay",
+    )
     p.add_argument("--out", type=str, default=None)
     args = p.parse_args()
 
@@ -67,7 +78,17 @@ def main() -> None:
 
     registry.ensure_registries()
 
+    extra = {"action_delay": {"enabled": True}} if args.action_delay else {}
+    if args.delay_ms is not None:
+        extra = {
+            "action_delay": {
+                "enabled": args.delay_ms > 0,
+                "delay_ms_range": [args.delay_ms, args.delay_ms],
+            }
+        }
+
     def make_env(num_envs, overrides):
+        overrides = {**overrides, **extra}
         return registry.make(
             "H2SuperMimic", sim_backend="mujoco", num_envs=num_envs, env_cfg_override=overrides
         )
