@@ -92,6 +92,41 @@ The console line prints the current LR (`lr ...`). During the high-LR part of a 
 benchmark dips (about -0.02 around the peak) and recovers once the LR decays; judge a restart
 by the checkpoints after the decay, not in the middle of it.
 
+### Action-delay training (optional, off by default)
+
+Randomised actuation delay as in SONIC: one 20 ms control step contains 4 physics sub-steps of 5 ms. Each env draws an integer d per episode (the range covers 5-20 ms, i.e. 1-4 sub-steps); in every control step the first d sub-steps still apply the **previous** PD target and only then switch to the new one.
+
+- Action side only; the maximum delay is one control step (20 ms), fixed within an episode (no per-step jitter). There is no observation delay, only the existing noise.
+- The delay is not part of the world-model context `xi`, so `xi_dim`, the checkpoint format and the exported ONNX are unchanged.
+- When enabled, a control step runs 4 x `backend.step(ctrl, 1)` instead of one `backend.step(ctrl, 4)`; the simulation is slower (not benchmarked).
+- Config: `env.action_delay.{enabled, delay_ms_range}`, default `enabled=false`. `env` is a plain dict, so add the key with `+` on the command line:
+
+```bash
+scripts/supermimic/train_h2_xpu_nohup.sh task=h2_supermimic/mujoco_xpu_full \
+    algo.supermimic.schedule.total_iterations=200000 +env.action_delay.enabled=true
+```
+
+For evaluation use `--action-delay` (random 5-20 ms) or `--delay-ms <ms>` (fixed, 0 disables):
+
+```bash
+uv run --no-sync scripts/supermimic/eval_benchmark.py --checkpoint <ckpt> --npz-dir $NPZ --sample 200 --delay-ms 20
+```
+
+**Evaluation** (full dataset, both checkpoints at 180 000 iterations; 200 random clips, eval protocol without noise / DR; mean normalised return, 0 falls):
+
+| eval delay | trained without delay | trained with delay | difference (with - without, 95% CI) |
+|---|---|---|---|
+| 0 ms | 0.9369 | 0.9128 | -0.0241 +-0.0035 |
+| 5 ms | 0.9353 | 0.9137 | -0.0216 +-0.0032 |
+| 10 ms | 0.9303 | 0.9122 | -0.0181 +-0.0032 |
+| 15 ms | 0.9259 | 0.9091 | -0.0167 +-0.0030 |
+| 20 ms | 0.9193 | 0.9035 | -0.0158 +-0.0032 |
+
+- Sensitivity: the delay-trained policy loses 0.0092 from 0 to 20 ms versus 0.0175 for the other (about half); its worst clip at 20 ms is 0.673 versus 0.575.
+- However it scores lower on average at every delay (about -0.016 to -0.024), so within 5-20 ms it does not pay off; hence **off by default**.
+- World-model error is also higher (nse1 about 0.031 near 180k iterations versus 0.0054 without delay), since the world model cannot see d and learns the average dynamics. Adding d to `xi` has not been tried.
+- These are idealised integer-sub-step delays in simulation; real actuator lag and observation delay are not modelled.
+
 ### Record and render rollouts
 
 `record_rollout.py` plays each clip once under the benchmark protocol (checkpoint or ONNX) and

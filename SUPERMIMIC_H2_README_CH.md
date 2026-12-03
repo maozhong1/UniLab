@@ -86,6 +86,41 @@ scripts/supermimic/train_h2_xpu_nohup.sh task=h2_supermimic/mujoco_xpu_continue1
 
 控制台日志会打印当前学习率（`lr ...`）。学习率重启后的高位阶段，评测分数会先下降（峰值附近约 -0.02），学习率降下来后再回升。判断重启是否有效，要看学习率降下来之后的 checkpoint，不要看中途的。
 
+### Action delay 训练（可选，默认关闭）
+
+模拟真机的随机执行延迟（参考 SONIC 的做法）：一个 20 ms 控制步含 4 个 5 ms 的物理 substep，每个 episode 每个 env 随机抽一个 d（取值范围对应 5–20 ms，即 1–4 个 substep），每个控制步的前 d 个 substep 仍使用**上一步**的 PD target，之后才切到新 target。
+
+- 只作用在 action 侧；最大延迟为 1 个控制步（20 ms），episode 内固定，不逐步抖动。观测侧没有延迟，只有原来的噪声。
+- delay 没有放进世界模型的 `xi`，所以 `xi_dim` 和 checkpoint 格式不变；导出的 ONNX 也不变。
+- 开启后每个控制步由 1 次 `backend.step(ctrl, 4)` 变成 4 次 `backend.step(ctrl, 1)`，仿真会慢一些（未做 benchmark）。
+- 配置 `env.action_delay.{enabled, delay_ms_range}`，默认 `enabled=false`。`env` 是普通 dict，命令行要用 `+` 追加：
+
+```bash
+scripts/supermimic/train_h2_xpu_nohup.sh task=h2_supermimic/mujoco_xpu_full \
+    algo.supermimic.schedule.total_iterations=200000 +env.action_delay.enabled=true
+```
+
+评测时用 `--action-delay`（5–20 ms 随机）或 `--delay-ms <ms>`（固定延迟，0 为关闭）：
+
+```bash
+uv run --no-sync scripts/supermimic/eval_benchmark.py --checkpoint <ckpt> --npz-dir $NPZ --sample 200 --delay-ms 20
+```
+
+**评测结果**（全量数据，两个 checkpoint 均为 180000 次迭代；随机抽 200 个 clip，评测协议为无噪声、无 DR；指标为平均归一化回报，0 次摔倒）：
+
+| 评测 delay | 未开 delay 训练 | 开 delay 训练 | 差值（开 − 未开，95% CI） |
+|---|---|---|---|
+| 0 ms | 0.9369 | 0.9128 | −0.0241 ±0.0035 |
+| 5 ms | 0.9353 | 0.9137 | −0.0216 ±0.0032 |
+| 10 ms | 0.9303 | 0.9122 | −0.0181 ±0.0032 |
+| 15 ms | 0.9259 | 0.9091 | −0.0167 ±0.0030 |
+| 20 ms | 0.9193 | 0.9035 | −0.0158 ±0.0032 |
+
+- 对 delay 的敏感度：开 delay 训练从 0 到 20 ms 下降 0.0092，未开的下降 0.0175，前者约一半；20 ms 下最差 clip 为 0.673，对未开的 0.575。
+- 但开 delay 训练在所有延迟档上的平均分都更低（约 −0.016 到 −0.024），在 5–20 ms 范围内整体不划算，所以**默认不开**。
+- 世界模型误差也更高（训练到约 18 万次迭代时 nse1 约 0.031，未开 delay 的约 0.0054），因为世界模型看不到 d，只能学平均动力学；把 d 加入 `xi` 是否有帮助尚未验证。
+- 以上只是仿真中理想化的整数 substep 延迟，不含真机的执行器滞后和观测延迟。
+
 ### 录制和渲染视频
 
 `record_rollout.py` 按评测协议把每个 clip 播放一遍（checkpoint 或 ONNX 都可以），记录每一步机器人和参考动作的 `qpos`。`render_rollout.py` 把记录离屏渲染成每个 clip 一个 mp4，可以再串成一个视频：
